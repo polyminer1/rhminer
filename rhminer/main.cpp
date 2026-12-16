@@ -65,6 +65,13 @@ int main(int argc, char** argv)
     printf("  Build %s (CUDA SDK %d.%d) %s %s\n\n", RH_BUILD_TYPE, CUDART_VERSION/1000, (CUDART_VERSION % 1000)/10, __DATE__, __TIME__);
 #else
     printf("\n  rhminer v%s beta for CPU by polyminer1 (https://github.com/polyminer1/rhminer)\n", RH_PROJECT_VERSION);
+#ifdef RH_WINDOWS_AVX2_BUILD
+    printf("  Unofficial Windows x64 AVX2 build. Upstream developer fee setting: 1%% (fastpool.xyz:10098).\n");
+    if (!IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE)) {
+        fprintf(stderr, "This build requires AVX2 support from the CPU and Windows.\n");
+        return 3;
+    }
+#endif
     printf("  Build %s %s %s %s \n\n", RH_OS_NAME, RH_BUILD_TYPE, __DATE__, __TIME__);
 #endif    
 

@@ -8,6 +8,8 @@ Support stratum and solo mining<br>
 Works on Windows 7,10, Ubuntu 16/18, and MacOS
 Also comes as a ScreenSaver on windows.
 
+For the experimental Windows x64 CPU optimization, see the [AVX2 build instructions, fee details and offline tests](tools/AVX2.md).
+
 ## Download prebuilt binaries
 **Current version is 2.3b** <br>
 Support Windows7, Windows 10, Ubuntu 16/18, MacOS <br>
