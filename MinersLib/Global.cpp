@@ -507,19 +507,21 @@ bool GlobalMiningPreset::UpdateToDevModeState(string& connectionParams)
         U32 maxItt = 0;
         while(m_nextDevFeeTimesMS.size() < 4)
         {
-            int k;
-            U64 val = nowMS + GetTimeRangeRnd((3 * t1M), (24 * t1H)-devPeriod);
-            for (k = 1; k < m_nextDevFeeTimesMS.size(); k++)
+            const U64 val = nowMS + GetTimeRangeRnd(3 * t1M, 24 * t1H - devPeriod);
+            // Compare the candidate with every accepted slot. Rechecking
+            // only the existing pairs can reject all subsequent candidates.
+            bool overlaps = false;
+            for (const U64 slot : m_nextDevFeeTimesMS)
             {
-                U64 dt = m_nextDevFeeTimesMS[k] - m_nextDevFeeTimesMS[k - 1];
-                if (dt > (5 * t1M))
-                    continue;
-                else
+                const U64 gap = val > slot ? val - slot : slot - val;
+                if (gap <= 5 * t1M) {
+                    overlaps = true;
                     break;
-            } 
-            if (k == (int)m_nextDevFeeTimesMS.size())
-                m_nextDevFeeTimesMS.push_back(val); 
-            
+                }
+            }
+            if (!overlaps)
+                m_nextDevFeeTimesMS.push_back(val);
+
             maxItt++;
             if (maxItt == 1024)
             {
