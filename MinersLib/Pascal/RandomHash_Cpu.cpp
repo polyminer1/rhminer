@@ -203,8 +203,28 @@ void RandomHash_SetHeader(RandomHash_State* state, U8* sourceHeader, U32 headerS
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 
-    inline RH_StridePtr RH_StrideArrayAllocOutput(RandomHash_State* state, U32 initialSize) 
+    // At most eight children per node, four rounds, 64-byte maximum
+    // digest and three 64-byte expansions. These checks also run in release.
+    static_assert(RH2_MAX_N == 4 && RH2_MAX_J == 8 && RH2_M == 64, "Review RH2 bounds");
+    static constexpr U32 MaxStrideBytes = 64 + (RH2_MAX_N - 1) * RH2_M;
+    static constexpr U32 MaxPartial = 1 + 8 + 8 * 8;
+    static constexpr U32 MaxOutputs = 1 + 8 * MaxPartial;
+    static_assert(MaxOutputs <= RH2_StrideArrayCount, "Output array too small");
+    static_assert(MaxOutputs * (RH_IDEAL_ALIGNMENT + MaxStrideBytes + 32) <= RH2_STRIDE_BANK_SIZE,
+                  "Stride bank too small");
+    struct InvalidStride { const char* cause; };
+
+    static inline bool WithinBank(RH_StridePtr p, RH_StridePtr bank)
     {
+        const uintptr_t offset = uintptr_t(p) - uintptr_t(bank);
+        return offset <= RH2_STRIDE_BANK_SIZE - RH_IDEAL_ALIGNMENT - MaxStrideBytes
+            && (offset & 31) == 0;
+    }
+
+    inline RH_StridePtr RH_StrideArrayAllocOutput(RandomHash_State* state, U32 initialSize)
+    {
+        if (state->m_stridesAllocIndex > RH2_STRIDE_BANK_SIZE - RH_IDEAL_ALIGNMENT - MaxStrideBytes)
+            throw InvalidStride{"allocation"};
         RH_ASSERT((size_t(state->m_stridesAllocIndex) % 32) == 0);
         RH_ASSERT((initialSize % 4) == 0);
         RH_StridePtr stride = state->m_pStridesInstances + (state->m_stridesAllocIndex/4);
@@ -265,7 +285,91 @@ inline void SetLastDWordLE(RH_StridePtr in_stride, U32 newNonce)
 }
 
 
-    void RandomHash_Expand(RandomHash_State* state, RH_StridePtr input, U32 seed, int round, int ExpansionFactor)
+struct LeafPlan {
+    U32 algorithm;
+    U32 transforms;
+    U32 digest[8];
+};
+
+#if defined(__AVX2__) && defined(_WIN32_WINNT) && defined(RH2_ENABLE_PREFLIGHT_4X) \
+    && defined(RH2_ENABLE_EXPAND_MERSSEN_INPLACE) && !defined(RH2_ENABLE_EXPAND_MERSSEN_USING_FAST4)
+#define RH2_BATCH_LEAVES
+// One independent MT19937 seed per lane. Only the first 2 or 4 outputs
+// are consumed. Keep MT[0..N], skip storage up to MT[397], then twist.
+template<int N>
+static inline void LeafRandomWords(__m256i seed, __m256i (&words)[N])
+{
+    const auto one = _mm256_set1_epi32(1);
+    const auto factor = _mm256_set1_epi32(0x6c078965);
+    auto step = [factor](__m256i x, __m256i i) {
+        auto y = _mm256_xor_si256(x, _mm256_srli_epi32(x, 30));
+        return _mm256_add_epi32(_mm256_mullo_epi32(y, factor), i);
+    };
+    __m256i first[N+1];
+    first[0] = seed;
+    for (int i = 1; i <= N; ++i)
+        first[i] = step(first[i-1], _mm256_set1_epi32(i));
+
+    auto x = first[N];
+    auto index = _mm256_set1_epi32(N+1);
+    for (int i = N+1; i < MERSENNE_TWISTER_PERIOD; ++i) {
+        x = step(x, index);
+        index = _mm256_add_epi32(index, one);
+    }
+    const auto high = _mm256_set1_epi32(0x80000000u);
+    for (int j = 0; j < N; ++j) {
+        x = step(x, _mm256_set1_epi32(MERSENNE_TWISTER_PERIOD+j));
+        auto pair = _mm256_or_si256(_mm256_and_si256(first[j], high),
+                                    _mm256_andnot_si256(high, first[j+1]));
+        auto mask = _mm256_sub_epi32(_mm256_setzero_si256(), _mm256_and_si256(pair, one));
+        auto v = _mm256_xor_si256(x, _mm256_srli_epi32(pair, 1));
+        v = _mm256_xor_si256(v, _mm256_and_si256(mask, _mm256_set1_epi32(MERSENNE_TWISTER_MAGIC)));
+        v = _mm256_xor_si256(v, _mm256_srli_epi32(v, 11));
+        v = _mm256_xor_si256(v, _mm256_and_si256(_mm256_slli_epi32(v, 7), _mm256_set1_epi32(0x9d2c5680u)));
+        v = _mm256_xor_si256(v, _mm256_and_si256(_mm256_slli_epi32(v, 15), _mm256_set1_epi32(0xefc60000u)));
+        words[j] = _mm256_xor_si256(v, _mm256_srli_epi32(v, 18));
+    }
+}
+
+struct LeafBatch {
+    LeafPlan plans[7];
+    U32 parentTransforms;
+
+    void prepare(RandomHash_State* state, U32 count, U32 parentExpansionSeed, bool saveDigest)
+    {
+        static_assert(RH2_MIN_J == 1 && RH2_MAX_J == 8 && RH2_MIN_N == 2 && RH2_MAX_N == 4 && RH2_M == 64,
+                      "Check lane count, PRNG consumption and maximum expansion");
+        alignas(32) U32 seeds[8] = {};
+        for (U32 i = 0; i < count; ++i)
+            seeds[i] = GetLastDWordLE(state->m_precalcPart2 + i * WorkBytesSize32);
+        alignas(32) U32 algorithm[8], transforms[8];
+        __m256i choices[2], steps[4];
+        LeafRandomWords(_mm256_load_si256((const __m256i*)seeds), choices);
+        _mm256_store_si256((__m256i*)algorithm, choices[0]);
+        // Neighbours occupy lanes 0..6. The parent's expansion seed is
+        // already known and can use the spare lane in the second batch.
+        LeafRandomWords(_mm256_insert_epi32(choices[1], parentExpansionSeed, 7), steps);
+        auto mask = _mm256_set1_epi32(7);
+        auto packed = _mm256_and_si256(steps[0], mask);
+        packed = _mm256_or_si256(packed, _mm256_slli_epi32(_mm256_and_si256(steps[1], mask), 8));
+        packed = _mm256_or_si256(packed, _mm256_slli_epi32(_mm256_and_si256(steps[2], mask), 16));
+        packed = _mm256_or_si256(packed, _mm256_slli_epi32(_mm256_and_si256(steps[3], mask), 24));
+        _mm256_store_si256((__m256i*)transforms, packed);
+        for (U32 i = 0; i < count; ++i) {
+            plans[i].algorithm = algorithm[i] % RH2_MAX_ALGO;
+            plans[i].transforms = transforms[i];
+            // Deeper calls reuse the SHA scratch space. Preserve just the
+            // digest needed to start each such subtree.
+            if (saveDigest)
+                memcpy(plans[i].digest, RH_STRIDE_GET_DATA(state->m_precalcPart2 + i * WorkBytesSize32), 32);
+        }
+        parentTransforms = transforms[7];
+    }
+};
+#endif
+
+
+    void RandomHash_Expand(RandomHash_State* state, RH_StridePtr input, U32 seed, int round, int ExpansionFactor, const U32* transforms)
     {
         U32 inputSize = RH_STRIDE_GET_SIZE(input);
 #if defined(RH2_ENABLE_EXPAND_MERSSEN_USING_FAST4)
@@ -368,6 +472,11 @@ inline void SetLastDWordLE(RH_StridePtr in_stride, U32 newNonce)
         rndGenExpand.index--;
 #else
         __m128i r1;
+#ifdef RH2_BATCH_LEAVES
+        if (transforms)
+            r1 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(*transforms));
+        else
+#endif
         {
             __m128i f1;
             __m128i c1 = _mm_cvtsi32_si128(0x9d2c5680);
@@ -643,11 +752,17 @@ inline void SetLastDWordLE(RH_StridePtr in_stride, U32 newNonce)
         RH_STRIDE_SET_SIZE(Result, 100);
         U8* resultPtr = RH_STRIDE_GET_DATA8(Result);
         U32 inoutSize = RH_STRIDEARRAY_GET_SIZE(inputs);
+        if (inoutSize - 1 >= MaxOutputs) throw InvalidStride{"count"};
         RH_StridePtr source;
         for (size_t i = 0; i < 100; i++)
         {
             source = RH_STRIDEARRAY_GET(inputs, merssen_twister_rand_fast_partial(&rndGenCompress, 204) % inoutSize);
+            if (!WithinBank(source, state->m_pStridesInstances) &&
+                !WithinBank(source, state->m_stideDBuffer[1 - state->m_stideDataFlipFlop].m_stridesInstances))
+                throw InvalidStride{"address"};
             U32 sourceSize = RH_STRIDE_GET_SIZE(source);
+            if (sourceSize - 16u > MaxStrideBytes - 16u)
+                throw InvalidStride{"length"};
             rval = merssen_twister_rand_fast_partial(&rndGenCompress, 204);
             resultPtr[i] = RH_STRIDE_GET_DATA8(source)[rval % sourceSize];
         }
@@ -662,8 +777,15 @@ inline void SetLastDWordLE(RH_StridePtr in_stride, U32 newNonce)
         RandomHash_SHA2_256(state->m_workBytes, finalHash, false, false);
 
     }
-    bool CalculateRoundOutputs(RandomHash_State* state, U32 in_round, RH_StrideArrayStruct& roundOutputs)
+    static RH_StridePtr FinishRound(RandomHash_State* state, U32 in_round, U32 rndHash,
+                                    U32 expansionSeed, const U32* transforms);
+
+    bool CalculateRoundOutputs(RandomHash_State* state, U32 in_round, RH_StrideArrayStruct& roundOutputs, const LeafPlan* firstLeaf = nullptr)
     {    
+        const U32* parentTransforms = nullptr;
+#ifdef RH2_BATCH_LEAVES
+        LeafBatch leaves;
+#endif
         U32 LSeed = 0;
         RH_ASSERT(in_round >= 1 && in_round <= RH2_MAX_N);
         RH_ASSERT(RH_STRIDE_GET_SIZE(state->m_roundInput) <= state->m_pascalHeaderSize);
@@ -671,13 +793,25 @@ inline void SetLastDWordLE(RH_StridePtr in_stride, U32 newNonce)
 #ifdef RH2_ENABLE_CACHE
         mersenne_twister_state   rndGen; 
 
-        if (state->m_partiallyComputedCount &&
+        // Only the first descent can consume the previous bank. A later
+        // neighbour can draw the same nonce as an earlier neighbour, but
+        // its freshly staged cache belongs to the current bank.
+        if (state->m_stridesAllocIndex == 0 && state->m_partiallyComputedLocalCount == 0 &&
+            state->m_partiallyComputedCount && in_round == RH2_MAX_N - 1 &&
             state->m_partiallyComputedRound == in_round &&
             GetLastDWordLE(state->m_roundInput) == state->m_partiallyComputedNonceHeader)
         {
             RH_STRIDEARRAY_RESET(roundOutputs);
 
             RH_StrideArrayPtr prevCompClone = &state->m_stideDBuffer[state->m_stideDataFlipFlop ? 0 : 1].m_partiallyComputedOutputsClone;
+            auto bank = state->m_stideDBuffer[1 - state->m_stideDataFlipFlop].m_stridesInstances;
+            if (prevCompClone->size - 1 >= MaxPartial) throw InvalidStride{"cached count"};
+            for (U32 k = 0; k < prevCompClone->size; ++k)
+            {
+                auto p = prevCompClone->strides[k];
+                if (!WithinBank(p, bank) || RH_STRIDE_GET_SIZE(p) - 80u > MaxStrideBytes - 80u)
+                    throw InvalidStride{"cached stride"};
+            }
             RH_STRIDEARRAY_COPY_ALL(roundOutputs, *prevCompClone);
 
            
@@ -711,15 +845,27 @@ inline void SetLastDWordLE(RH_StridePtr in_stride, U32 newNonce)
         else
         {
             RH_StrideArrayStruct parenAndNeighbortOutputs;
-#ifdef RH2_ENABLE_PREFLIGHT_4X
-            if (in_round - 1 == 1)
-                RandomHash_SHA2_256_Part2(state->m_roundInput, state->m_preflightData, state->m_workBytes);
-#endif
-            if (CalculateRoundOutputs(state, in_round - 1, parenAndNeighbortOutputs) == true)
+#ifdef RH2_BATCH_LEAVES
+            if (in_round == 2 && firstLeaf)
             {
-                RH_STRIDEARRAY_RESET(roundOutputs); 
-                RH_STRIDEARRAY_COPY_ALL(roundOutputs, parenAndNeighbortOutputs);
-                return true;
+                RH_STRIDE_SET_SIZE(state->m_workBytes, 32);
+                memcpy(RH_STRIDE_GET_DATA(state->m_workBytes), firstLeaf->digest, 32);
+                RH_StridePtr leaf = FinishRound(state, 1, firstLeaf->algorithm, 0, &firstLeaf->transforms);
+                RH_STRIDEARRAY_PUSHBACK(parenAndNeighbortOutputs, leaf);
+            }
+            else
+#endif
+            {
+#ifdef RH2_ENABLE_PREFLIGHT_4X
+                if (in_round == 2)
+                    RandomHash_SHA2_256_Part2(state->m_roundInput, state->m_preflightData, state->m_workBytes);
+#endif
+                if (CalculateRoundOutputs(state, in_round - 1, parenAndNeighbortOutputs, firstLeaf))
+                {
+                    RH_STRIDEARRAY_RESET(roundOutputs);
+                    RH_STRIDEARRAY_COPY_ALL(roundOutputs, parenAndNeighbortOutputs);
+                    return true;
+                }
             }
 
             LSeed = GetLastDWordLE( RH_STRIDEARRAY_GET(parenAndNeighbortOutputs, RH_STRIDEARRAY_GET_SIZE(parenAndNeighbortOutputs)-1) );
@@ -768,7 +914,15 @@ inline void SetLastDWordLE(RH_StridePtr in_stride, U32 newNonce)
                 MT++;
             }
 
-            state->m_workBytes = state->m_precalcPart2 - WorkBytesSize32;
+#ifdef RH2_BATCH_LEAVES
+            if (LNumNeighbours >= 2)
+            {
+                // After the neighbour nonces come the compression, algorithm
+                // and expansion words. Do not advance the parent's generator.
+                leaves.prepare(state, LNumNeighbours, rndGen.MT[rndGen.index + LNumNeighbours + 2], in_round > 2);
+                parentTransforms = &leaves.parentTransforms;
+            }
+#endif
 #endif 
 
 
@@ -777,10 +931,25 @@ inline void SetLastDWordLE(RH_StridePtr in_stride, U32 newNonce)
                 LSeed = merssen_twister_rand_fast_partial_12(&rndGen);
                 SetLastDWordLE(state->m_roundInput, LSeed); 
 #ifdef RH2_ENABLE_PREFLIGHT_4X
-                state->m_workBytes += WorkBytesSize32;
+                state->m_workBytes = state->m_precalcPart2 + i * WorkBytesSize32;
+#ifdef RH2_BATCH_LEAVES
+                if (parentTransforms && in_round == 2)
+                {
+                    // Round 1 cannot finish a hash or change the partial cache.
+                    U32 algorithm = leaves.plans[i].algorithm;
+                    RH_StridePtr leaf = FinishRound(state, 1, algorithm, 0, &leaves.plans[i].transforms);
+                    RH_STRIDEARRAY_PUSHBACK(roundOutputs, leaf);
+                    continue;
+                }
+#endif
                 RH_ASSERT(state->m_workBytes < state->m_precalcPart2 + sizeof(state->m_precalcPart2)/4);
 #endif
-                bool LNeighbourWasLastRound = CalculateRoundOutputs(state, in_round - 1, parenAndNeighbortOutputs);
+                const LeafPlan* neighbour = nullptr;
+#ifdef RH2_BATCH_LEAVES
+                if (parentTransforms)
+                    neighbour = &leaves.plans[i];
+#endif
+                bool LNeighbourWasLastRound = CalculateRoundOutputs(state, in_round - 1, parenAndNeighbortOutputs, neighbour);
                 RH_STRIDEARRAY_PUSHBACK_MANY(roundOutputs, parenAndNeighbortOutputs); 
                 
 #ifdef RH2_ENABLE_CACHE
@@ -825,6 +994,18 @@ inline void SetLastDWordLE(RH_StridePtr in_stride, U32 newNonce)
             RH_ASSERT(RH_STRIDE_GET_SIZE(state->m_workBytes) <= 100);
         }
         U32 rndHash = (merssen_twister_rand_fast_partial_12(&rndGen) % RH2_MAX_ALGO);
+        U32 expansionSeed = merssen_twister_rand_fast_partial_12(&rndGen);
+        RH_StridePtr output = FinishRound(state, in_round, rndHash, expansionSeed, parentTransforms);
+        RH_STRIDEARRAY_PUSHBACK(roundOutputs, output);
+
+        bool finalResult = (in_round == RH2_MAX_N) || ((in_round >= RH2_MIN_N) && ((GetLastDWordLE(output) % RH2_MAX_N) == 0));
+        return finalResult;
+    }
+
+
+    static RH_StridePtr FinishRound(RandomHash_State* state, U32 in_round, U32 rndHash,
+                                    U32 expansionSeed, const U32* transforms)
+    {
         RH_StridePtr input = state->m_workBytes;
         RH_ASSERT(RH_STRIDE_GET_SIZE(state->m_workBytes) < WorkBytesSize);
         RH_StridePtr output = RH_StrideArrayAllocOutput(state, c_AlgoSize[rndHash]);
@@ -911,21 +1092,13 @@ inline void SetLastDWordLE(RH_StridePtr in_stride, U32 newNonce)
 
 
         RH_ASSERT(RH_STRIDE_GET_SIZE(state->m_workBytes) <= 100);
-        RH_ASSERT(RH_STRIDE_GET_SIZE(output) == c_AlgoSize[rndHash]);
+        if (RH_STRIDE_GET_SIZE(output) != c_AlgoSize[rndHash])
+            throw InvalidStride{"digest length"};
 
 
-        LSeed = merssen_twister_rand_fast_partial_12(&rndGen);
-        RandomHash_Expand(state, 
-                               output, 
-                               LSeed, 
-                               in_round, 
-                               RH2_MAX_N - in_round);
-        RH_STRIDEARRAY_PUSHBACK(roundOutputs, output);
-
-        bool finalResult = (in_round == RH2_MAX_N) || ((in_round >= RH2_MIN_N) && ((GetLastDWordLE(output) % RH2_MAX_N) == 0));
-        return finalResult;
+        RandomHash_Expand(state, output, expansionSeed, in_round, RH2_MAX_N - in_round, transforms);
+        return output;
     }
-
 
     void RandomHash_Init(RandomHash_State* allStates, U32 startNonce)
     {
@@ -950,7 +1123,7 @@ inline void SetLastDWordLE(RH_StridePtr in_stride, U32 newNonce)
         }
         else
         {
-            if (state->m_partiallyComputedNonceHeader && state->m_partiallyComputedNonceHeader != U32_Max)
+            if (state->m_partiallyComputedCount && state->m_partiallyComputedNonceHeader != U32_Max)
             {
                 startNonce = state->m_partiallyComputedNonceHeader;
             }
@@ -962,7 +1135,7 @@ inline void SetLastDWordLE(RH_StridePtr in_stride, U32 newNonce)
     
   
 
-    void RandomHash_Search(RandomHash_State* in_state, RandomHashResult& out_hashes, U32 startNonce)
+    static void SearchOnce(RandomHash_State* in_state, RandomHashResult& out_hashes, U32 startNonce)
     {
         in_state->m_partiallyComputedLocalCount = 0;
         in_state->out_hashes = &out_hashes;
@@ -979,4 +1152,28 @@ inline void SetLastDWordLE(RH_StridePtr in_stride, U32 newNonce)
         }
 
         RH_ASSERT(out_hashes.count <= RandomHashResult::MaxHashes);
+    }
+
+    void RandomHash_Search(RandomHash_State* state, RandomHashResult& out, U32 nonce)
+    {
+        for (unsigned attempt = 0; attempt < 2; ++attempt)
+        {
+            try {
+                SearchOnce(state, out, nonce);
+                return;
+            } catch (const InvalidStride& error) {
+                // Discard every partial output. Retry the actual primary
+                // nonce once from its header without using either cache.
+                nonce = out.nonces[0];
+                out.count = 0;
+                memset(out.hashes[0], 0xff, sizeof(out.hashes[0]));
+                state->m_partiallyComputedCount = 0;
+                state->m_partiallyComputedRound = U32_Max;
+                state->m_partiallyComputedNonceHeader = U32_Max;
+                state->m_isNewHeader = state->m_isCalculatePreflight = 1;
+                fprintf(stderr, "RH2 invalid %s, %s search\n", error.cause,
+                        attempt ? "discarding" : "recomputing");
+                fflush(stderr);
+            }
+        }
     }
